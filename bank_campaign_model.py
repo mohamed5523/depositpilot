@@ -306,3 +306,54 @@ else:
 print(f'Additivity check: base value + sum of SHAP values = {rebuilt:.4f} | model output = {own:.4f} | '
       f'match: {np.isclose(rebuilt, own, atol=1e-4)}')
 print(f'SHAP values are in {units} units for this {explained_name} model, not percentage points')
+
+# 7. Fairness by age band and errors by job, on out-of-fold predictions of the development set
+print('\n=== 7. Fairness and segments ===')
+pred_oof = (oof[SELECTED] >= THRESHOLD).astype(int)
+band = pd.cut(X_dev['age'], bins=[0, 30, 60, 200], labels=['under 30', '30 to 59', '60 and over'], right=False)
+fair = pd.DataFrame({'band': band, 'y': y_dev, 'pred': pred_oof})
+fair_rows = []
+for name, g in fair.groupby('band', observed=True):
+    tp = int(((g['pred'] == 1) & (g['y'] == 1)).sum())
+    fp = int(((g['pred'] == 1) & (g['y'] == 0)).sum())
+    fn = int(((g['pred'] == 0) & (g['y'] == 1)).sum())
+    tn = int(((g['pred'] == 0) & (g['y'] == 0)).sum())
+    n = len(g)
+    fair_rows.append({'age_band': name, 'n': n, 'tp': tp, 'fp': fp, 'fn': fn, 'tn': tn, 'base_rate': (tp + fn) / n,
+                      'selection_rate': (tp + fp) / n, 'tpr': tp / (tp + fn), 'fpr': fp / (fp + tn),
+                      'small_band': n < MIN_N})
+fairness = pd.DataFrame(fair_rows)
+print(fairness.round(4).to_string(index=False))
+gaps = {'Demographic parity difference': fairness['selection_rate'].max() - fairness['selection_rate'].min(),
+        'Disparate impact ratio': fairness['selection_rate'].min() / fairness['selection_rate'].max(),
+        'Equal opportunity difference': fairness['tpr'].max() - fairness['tpr'].min()}
+for k, v in gaps.items():
+    print(f'{k}: {v:.4f}')
+print(f"Base-rate gap between bands (for comparison): {fairness['base_rate'].max() - fairness['base_rate'].min():.4f}")
+fairness['selection_to_base'] = fairness['selection_rate'] / fairness['base_rate']
+print('Selection rate divided by base rate:', dict(zip(fairness['age_band'], fairness['selection_to_base'].round(2))))
+four_fifths = gaps['Disparate impact ratio'] < 0.8
+print('Four-fifths rule warning flag (ratio below 0.8):', four_fifths)
+mid = fairness.set_index('age_band').loc['30 to 59']
+print(f"Hand check, 30 to 59: selection rate (tp + fp) / n = ({mid['tp']} + {mid['fp']}) / {mid['n']} = "
+      f"{(mid['tp'] + mid['fp']) / mid['n']:.4f} | TPR tp / (tp + fn) = {mid['tp']} / ({mid['tp']} + {mid['fn']}) = "
+      f"{mid['tp'] / (mid['tp'] + mid['fn']):.4f}")
+fairness.to_csv('fairness_by_age_band.csv', index=False)
+print('Saved fairness_by_age_band.csv')
+
+seg = pd.DataFrame({'job': df.loc[X_dev.index, 'job'], 'y': y_dev, 'pred': pred_oof})
+seg['error'] = (seg['y'] != seg['pred']).astype(int)
+print(f"Overall out-of-fold error rate: {seg['error'].mean():.4f}")
+seg_rows = []
+for job, g in seg.groupby('job'):
+    tp = int(((g['pred'] == 1) & (g['y'] == 1)).sum())
+    low, high = bootstrap_ci(g['error'])
+    seg_rows.append({'job': job, 'n': len(g), 'positive_rate': g['y'].mean(), 'selection_rate': g['pred'].mean(),
+                     'error_rate': g['error'].mean(),
+                     'ci_low': low, 'ci_high': high, 'recall': tp / g['y'].sum(),
+                     'precision': tp / g['pred'].sum() if g['pred'].sum() else np.nan, 'small_segment': len(g) < MIN_N})
+segments = pd.DataFrame(seg_rows).sort_values('error_rate', ascending=False).reset_index(drop=True)
+print(segments.round(4).to_string(index=False))
+segments.to_csv('segment_errors_by_job.csv', index=False)
+print('Saved segment_errors_by_job.csv')
+print(f"Overall out-of-fold selection rate: {seg['pred'].mean():.4f}")
