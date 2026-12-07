@@ -238,3 +238,71 @@ print(f"Per-fold PR-AUC of {SELECTED}: {np.round(fold_pr[SELECTED], 4).tolist()}
 called = (test_proba >= THRESHOLD).mean()
 saving = 1 - test[f'Expected cost at {THRESHOLD:.2f}'] / test['Expected cost, contact nobody']
 print(f'At {THRESHOLD:.2f} the model calls {called:.1%} of test clients; its cost is {saving:.1%} below contacting nobody')
+
+# 6. Explain on the test set, after every metric above is recorded
+print('\n=== 6. Explain ===')
+if hasattr(final_model, 'feature_importances_'):
+    explained_name, explained = SELECTED, final_model
+else:
+    explained_name = 'LightGBM (tuned)'
+    explained = clone(candidates[explained_name]).fit(X_dev, y_dev)
+print('Explained model:', explained_name)
+
+# sanity check: the same model retrained once with a pure-noise column, which should land near the bottom
+rng = np.random.default_rng(RANDOM_STATE)
+X_dev_noise = X_dev.assign(noise=rng.normal(size=len(X_dev)))
+X_test_noise = X_test.assign(noise=rng.normal(size=len(X_test)))
+noise_model = clone(explained).fit(X_dev_noise, y_dev)
+perm = permutation_importance(noise_model, X_test_noise, y_test, n_repeats=10, scoring='average_precision',
+                              random_state=RANDOM_STATE)
+perm_table = pd.DataFrame({'feature': X_test_noise.columns, 'importance_mean': perm.importances_mean,
+                           'importance_std': perm.importances_std}).sort_values('importance_mean', ascending=False)
+perm_table = perm_table.reset_index(drop=True)
+perm_table.to_csv('permutation_importance.csv', index=False)
+noise_rank = int(perm_table.index[perm_table['feature'] == 'noise'][0]) + 1
+print('Top 10 permutation importance (drop in PR-AUC, test set, model with the noise column):')
+print(perm_table.head(10).round(4).to_string(index=False))
+print(f'Noise column rank in permutation importance: {noise_rank} of {len(perm_table)}')
+noise_row = perm_table.loc[noise_rank - 1]
+clear = perm_table[perm_table['importance_mean'] > 2 * perm_table['importance_std']]
+print(f"Noise importance: {noise_row['importance_mean']:.4f} +/- {noise_row['importance_std']:.4f} | "
+      f"columns whose mean drop is more than twice its std: {len(clear)}, noise among them: {'noise' in set(clear['feature'])}")
+print('Saved permutation_importance.csv')
+
+if isinstance(explained, LGBMClassifier):
+    X_shap, units = X_test, 'log-odds'
+else:
+    X_shap, units = X_test.sample(2000, random_state=RANDOM_STATE), 'probability'
+sv = shap.TreeExplainer(explained)(X_shap)
+if sv.values.ndim == 3:
+    sv = sv[:, :, 1]
+print('SHAP values shape:', sv.values.shape, '| units:', units)
+mean_abs = pd.Series(np.abs(sv.values).mean(axis=0), index=X_shap.columns).sort_values(ascending=False)
+print('Top 5 mean |SHAP|:')
+print(mean_abs.head(5).round(4).to_string())
+noise_sv = shap.TreeExplainer(noise_model)(X_test_noise.loc[X_shap.index])
+if noise_sv.values.ndim == 3:
+    noise_sv = noise_sv[:, :, 1]
+noise_abs = pd.Series(np.abs(noise_sv.values).mean(axis=0), index=X_test_noise.columns).sort_values(ascending=False)
+shap_noise_rank = list(noise_abs.index).index('noise') + 1
+print(f'Noise column rank in SHAP (model with the noise column): {shap_noise_rank} of {len(noise_abs)} | '
+      f"mean |SHAP| {noise_abs['noise']:.4f} vs top column {noise_abs.index[0]} {noise_abs.iloc[0]:.4f}")
+
+shap.plots.bar(sv, max_display=15, show=False)
+save_plot('shap_bar.png', f'{explained_name}: mean |SHAP value| on the test set ({units})')
+shap.plots.beeswarm(sv, max_display=15, show=False)
+save_plot('shap_beeswarm.png', f'{explained_name}: SHAP values on the test set ({units})')
+shap_proba = explained.predict_proba(X_shap)[:, 1]
+client = int(np.argmax(shap_proba))
+print(f'Waterfall client: test row {client} (the client the model ranks first, probability {shap_proba[client]:.4f})')
+shap.plots.waterfall(sv[client], max_display=12, show=False)
+save_plot('shap_waterfall.png', f'{explained_name}: why this client is ranked first ({units})')
+
+rebuilt = sv.base_values[client] + sv.values[client].sum()
+if units == 'log-odds':
+    own = explained.predict(X_shap.iloc[[client]], raw_score=True)[0]
+else:
+    own = explained.predict_proba(X_shap.iloc[[client]])[0, 1]
+print(f'Additivity check: base value + sum of SHAP values = {rebuilt:.4f} | model output = {own:.4f} | '
+      f'match: {np.isclose(rebuilt, own, atol=1e-4)}')
+print(f'SHAP values are in {units} units for this {explained_name} model, not percentage points')
