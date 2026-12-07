@@ -183,3 +183,58 @@ rows.append(summarise('LightGBM (tuned)', s))
 table = pd.DataFrame(rows).sort_values('pr_auc_mean', ascending=False).reset_index(drop=True)
 print(table.round(4).to_string(index=False))
 top_two = compare_top_two(table)
+
+# 5. Thresholds on out-of-fold probabilities, decision rule, single test evaluation
+print('\n=== 5. Thresholds, decision rule and single test ===')
+cost_nobody = COST_FN * int(y_dev.sum())
+cost_everyone = COST_FP * int((y_dev == 0).sum())
+print(f'Development costs of the naive policies: contact nobody {cost_nobody} | contact everyone {cost_everyone}')
+oof, cost_rows = {}, []
+for name, model in candidates.items():
+    oof[name] = cross_val_predict(model, X_dev, y_dev, cv=cv, method='predict_proba')[:, 1]
+    costs = [expected_cost(y_dev, oof[name], t) for t in THRESHOLDS]
+    best = int(np.argmin(costs))
+    cost_rows.append({'model': name, 'best_threshold': THRESHOLDS[best], 'oof_cost': costs[best],
+                      'oof_cost_at_0.5': expected_cost(y_dev, oof[name], 0.5)})
+table = table.merge(pd.DataFrame(cost_rows), on='model').sort_values('oof_cost').reset_index(drop=True)
+print(table[['model', 'best_threshold', 'oof_cost', 'oof_cost_at_0.5', 'fit_time_s']].round(4).to_string(index=False))
+table.to_csv('model_comparison.csv', index=False)
+print('Saved model_comparison.csv')
+
+print('Decision rule (written before the results):', DECISION_RULE)
+best_row, runner_row = table.iloc[0], table.iloc[1]
+cost_gap = (runner_row['oof_cost'] - best_row['oof_cost']) / best_row['oof_cost']
+runner_faster = runner_row['fit_time_s'] < best_row['fit_time_s']
+if cost_gap < 0.05 and runner_faster:
+    SELECTED = runner_row['model']
+    reason = f"the runner-up costs only {cost_gap:.1%} more and trains faster, so the speed clause applies"
+else:
+    SELECTED = best_row['model']
+    reason = (f"it has the lowest out-of-fold expected cost; the runner-up ({runner_row['model']}) costs "
+              f"{cost_gap:.1%} more" + (' and trains faster' if runner_faster else ' and does not train faster'))
+THRESHOLD = float(table.set_index('model').loc[SELECTED, 'best_threshold'])
+print(f"Best: {best_row['model']} | runner-up: {runner_row['model']} | cost gap {cost_gap:.1%} | "
+      f"runner-up faster: {runner_faster}")
+print(f'Selected model: {SELECTED} ({reason}) | threshold {THRESHOLD:.2f}')
+
+print('\n' + '=' * 20, 'SINGLE TEST EVALUATION (run once, nothing is changed after it)', '=' * 20)
+final_model = clone(candidates[SELECTED]).fit(X_dev, y_dev)
+test_proba = final_model.predict_proba(X_test)[:, 1]
+test = {'PR-AUC': average_precision_score(y_test, test_proba), 'Baseline PR-AUC (positive rate)': y_test.mean(),
+        'ROC-AUC': roc_auc_score(y_test, test_proba)}
+for t in [THRESHOLD, 0.5]:
+    pred = (test_proba >= t).astype(int)
+    test[f'Precision at {t:.2f}'] = precision_score(y_test, pred, zero_division=0)
+    test[f'Recall at {t:.2f}'] = recall_score(y_test, pred)
+    test[f'Expected cost at {t:.2f}'] = expected_cost(y_test, test_proba, t)
+test['Expected cost, contact nobody'] = COST_FN * int(y_test.sum())
+test['Expected cost, contact everyone'] = COST_FP * int((y_test == 0).sum())
+for k, v in test.items():
+    print(f'{k:36}: {v:.4f}' if isinstance(v, float) else f'{k:36}: {v}')
+cv_row = table.set_index('model').loc[SELECTED]
+print(f"PR-AUC cross-validation {cv_row['pr_auc_mean']:.4f} +/- {cv_row['pr_auc_std']:.4f} | test {test['PR-AUC']:.4f} | "
+      f"difference {test['PR-AUC'] - cv_row['pr_auc_mean']:+.4f}")
+print(f"Per-fold PR-AUC of {SELECTED}: {np.round(fold_pr[SELECTED], 4).tolist()}")
+called = (test_proba >= THRESHOLD).mean()
+saving = 1 - test[f'Expected cost at {THRESHOLD:.2f}'] / test['Expected cost, contact nobody']
+print(f'At {THRESHOLD:.2f} the model calls {called:.1%} of test clients; its cost is {saving:.1%} below contacting nobody')
