@@ -114,3 +114,10 @@ y = df['y']
 assert 'duration' not in X.columns, 'duration leaks the outcome'
 print("Categorical columns one-hot encoded with 'unknown' kept as its own category")
 print('Final feature count:', X.shape[1])
+
+# 2. Split: the test part stays locked until the single evaluation in section 5
+print('\n=== 2. Split ===')
+X_dev, X_test, y_dev, y_test = train_test_split(X, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE)
+print(f'Development rows: {len(X_dev)} | test rows: {len(X_test)}')
+print(f'Positive rate, full: {y.mean():.4f} | development: {y_dev.mean():.4f} | test: {y_test.mean():.4f}')
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
