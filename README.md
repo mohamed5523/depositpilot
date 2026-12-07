@@ -54,7 +54,7 @@ From the project folder, with `.venv` active:
 python bank_campaign_model.py
 ```
 
-The script prints every number used in the report, section by section (1. Data audit to 8. Report), and ends with its run time: about 9 minutes on a 2-core machine, less on most laptops. Every random step uses `random_state=42`, so a second run gives the same numbers; only the fit times change, because they are measured on your machine. LightGBM 4.7 prints a warning that the `eval_set` argument is deprecated; it is only a warning and does not change the results.
+The script prints every number used in the report, section by section (1. Data audit to 8. Report), and ends with its run time: about 9 minutes on a 2-core machine, less on most laptops. Every random step uses `random_state=42`, so a second run gives the same numbers; only the fit times change, because they are measured on your machine. The speed clause of the decision rule compares these measured fit times. On a machine that is not busy, the default LightGBM fits about 7 times faster than the tuned one, so the same model is selected on every run. LightGBM uses all processor cores, and heavy programs running at the same time can slow it down many times over, which could change the times and the selection, so run the script on its own. LightGBM 4.7 prints a warning that the `eval_set` argument is deprecated; it is only a warning and does not change the results.
 
 ## Output files
 
