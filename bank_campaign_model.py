@@ -145,3 +145,41 @@ base = table.set_index('model').loc['Baseline (prior)']
 print(f"Baseline check: PR-AUC {base['pr_auc_mean']:.4f} vs development positive rate {y_dev.mean():.4f} | "
       f"ROC-AUC {base['roc_auc_mean']:.4f} vs 0.5")
 top_two_before = compare_top_two(table)
+
+# 4. Tune LightGBM: tree count by early stopping, then RandomizedSearchCV, all on development rows
+print('\n=== 4. Tune LightGBM ===')
+X_tr, X_val, y_tr, y_val = train_test_split(X_dev, y_dev, test_size=0.25, stratify=y_dev, random_state=RANDOM_STATE)
+print(f'Early-stopping split from development: train {len(X_tr)} rows, validation {len(X_val)} rows')
+# a generous cap: with balanced class weights the validation logloss keeps improving for a long time
+MAX_TREES = 5000
+es_model = LGBMClassifier(n_estimators=MAX_TREES, learning_rate=0.05, class_weight='balanced',
+                          random_state=RANDOM_STATE, verbose=-1)
+es_model.fit(X_tr, y_tr, eval_set=[(X_val, y_val)], eval_metric='binary_logloss',
+             callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)])
+BEST_ITER = es_model.best_iteration_
+print(f'Best iteration on the validation split: {BEST_ITER} of {MAX_TREES}')
+assert BEST_ITER < MAX_TREES, 'early stopping never triggered'
+print(f'Tree count frozen at {BEST_ITER} for the search, cross-validation and the final model')
+
+param_space = {
+    'num_leaves': [15, 31, 63, 127],
+    'min_child_samples': [10, 20, 50, 100],
+    'colsample_bytree': [0.6, 0.8, 1.0],
+    'subsample': [0.6, 0.8, 1.0],
+    'reg_lambda': [0.0, 1.0, 5.0, 10.0],
+}
+fixed = {'n_estimators': BEST_ITER, 'learning_rate': 0.05, 'class_weight': 'balanced', 'subsample_freq': 1,
+         'random_state': RANDOM_STATE, 'verbose': -1}
+search = RandomizedSearchCV(LGBMClassifier(**fixed), param_space, n_iter=10, scoring='average_precision', cv=cv,
+                            random_state=RANDOM_STATE)
+search.fit(X_dev, y_dev)
+print('Best parameters:', search.best_params_)
+print(f'Best search PR-AUC: {search.best_score_:.4f}')
+
+candidates['LightGBM (tuned)'] = LGBMClassifier(**fixed, **search.best_params_)
+s = score(candidates['LightGBM (tuned)'])
+fold_pr['LightGBM (tuned)'] = s['test_pr_auc']
+rows.append(summarise('LightGBM (tuned)', s))
+table = pd.DataFrame(rows).sort_values('pr_auc_mean', ascending=False).reset_index(drop=True)
+print(table.round(4).to_string(index=False))
+top_two = compare_top_two(table)
