@@ -357,3 +357,144 @@ print(segments.round(4).to_string(index=False))
 segments.to_csv('segment_errors_by_job.csv', index=False)
 print('Saved segment_errors_by_job.csv')
 print(f"Overall out-of-fold selection rate: {seg['pred'].mean():.4f}")
+
+# 8. Report: every number below is taken from the variables computed above
+print('\n=== 8. Report ===')
+by_model = table.set_index('model')
+cv_view = table.sort_values('pr_auc_mean', ascending=False)[['model', 'pr_auc_mean', 'pr_auc_std', 'roc_auc_mean',
+                                                              'roc_auc_std', 'fit_time_s']]
+cv_view.columns = ['Model', 'PR-AUC mean', 'PR-AUC std', 'ROC-AUC mean', 'ROC-AUC std', 'Fit time (s)']
+cost_view = table[['model', 'best_threshold', 'oof_cost', 'oof_cost_at_0.5']]
+cost_view.columns = ['Model', 'Best threshold', 'Expected cost', 'Expected cost at 0.5']
+test_view = pd.DataFrame({'Test measure (one evaluation)': list(test),
+                          'Value': [f'{v:.4f}' if isinstance(v, float) else f'{v:,}' for v in test.values()]})
+perm_view = perm_table.head(5)
+perm_view.columns = ['Column', 'Drop in PR-AUC', 'Std']
+fair_view = fairness[['age_band', 'n', 'base_rate', 'selection_rate', 'tpr', 'fpr']]
+fair_view.columns = ['Age band', 'n', 'Base rate', 'Selection rate', 'TPR', 'FPR']
+seg_view = segments[['job', 'n', 'positive_rate', 'selection_rate', 'error_rate', 'ci_low', 'ci_high', 'recall',
+                     'precision', 'small_segment']]
+seg_view.columns = ['Job', 'n', 'Positive rate', 'Selection rate', 'Error rate', 'CI low', 'CI high', 'Recall',
+                    'Precision', 'Small (< 100)']
+
+tuned_pr, default_pr = by_model.loc['LightGBM (tuned)', 'pr_auc_mean'], by_model.loc['LightGBM (default)', 'pr_auc_mean']
+low_fold, high_fold = fold_pr[SELECTED].min(), fold_pr[SELECTED].max()
+inside = low_fold <= test['PR-AUC'] <= high_fold
+hi, lo = fairness.loc[fairness['selection_rate'].idxmax()], fairness.loc[fairness['selection_rate'].idxmin()]
+tpr_hi, tpr_lo = fairness.loc[fairness['tpr'].idxmax()], fairness.loc[fairness['tpr'].idxmin()]
+smallest = fairness.loc[fairness['n'].idxmin()]
+worst, second, best_seg = segments.iloc[0], segments.iloc[1], segments.iloc[-1]
+n_small = int(segments['small_segment'].sum())
+base_gap = fairness['base_rate'].max() - fairness['base_rate'].min()
+ratios = ', '.join(f'{r.age_band} {r.selection_to_base:.2f}' for r in
+                   fairness.sort_values('selection_to_base', ascending=False).itertuples())
+
+lines = [
+    '# DepositPilot: Model Selection Report',
+    '## Question',
+    'Which clients should the agents call first? The model ranks bank clients by how likely they are to subscribe to '
+    f"a term deposit. Data: UCI Bank Marketing (`bank-full.csv`), {len(df):,} past calls, {y.mean():.1%} of them a yes.",
+    '## Protocol',
+    '- **Leakage:** `duration` is the length of the last call, known only after the call has happened, so a model '
+    'using it cannot help decide whom to call. It was dropped before modelling and the script asserts it is not a feature.',
+    f"- **Data:** text columns one-hot encoded with 'unknown' kept as its own category ({X.shape[1]} features); "
+    f"`pdays` = -1 (never contacted before, {int((df['pdays'] == -1).sum()):,} rows) is kept as a value.",
+    f'- **Split:** stratified 80/20 (random_state={RANDOM_STATE}): {len(X_dev):,} development and {len(X_test):,} '
+    f'test rows, positive rate {y_dev.mean():.3f} in both. The test set is used once, for the selected model, and '
+    'afterwards only for the explanations.',
+    f'- **Metric:** PR-AUC next to its baseline, the positive rate ({y.mean():.3f}); ROC-AUC as a reference. Accuracy '
+    f'is not used: always saying no is already {1 - y.mean():.1%} accurate and finds nobody. All models share one '
+    'StratifiedKFold(5, shuffle=True, random_state=42).',
+    '- **Candidates:** a same-probability baseline, logistic regression (scaled inside a pipeline), a 300-tree Random '
+    'Forest and a 300-tree LightGBM (learning rate 0.05), all with balanced class weights, plus a tuned LightGBM '
+    '(tree count by early stopping, 50 rounds, binary log loss, on a 25% validation split of the development set; '
+    'five settings by RandomizedSearchCV, 10 combinations, PR-AUC, development set only).',
+    f'- **Costs (teaching assumptions, not bank figures):** a missed subscriber costs {COST_FN} units, a wasted call '
+    f'{COST_FP}. Each model gets the threshold between 0.05 and 0.95 with the lowest cost on out-of-fold probabilities.',
+    f'- **Decision rule (written before the results):** {DECISION_RULE}',
+    '## Results',
+    md_table(cv_view, 4),
+    f"The baseline's PR-AUC ({base['pr_auc_mean']:.3f}) equals the positive rate and its ROC-AUC is "
+    f"{base['roc_auc_mean']:.3f}. Before tuning, {top_two_before}. After tuning, {top_two}.",
+    f'Early stopping chose {BEST_ITER} trees, frozen for the search, cross-validation and the final model; best '
+    f'settings {search.best_params_}. '
+    + ('The tuned LightGBM scored higher than the default one.' if tuned_pr > default_pr else
+       f'The tuned LightGBM did not beat the default one ({tuned_pr:.4f} against {default_pr:.4f}): the tree count '
+       'that minimised log loss did not give a better ranking of the clients.'),
+    md_table(cost_view, 2),
+    f'Policies to beat on the development set: contact nobody costs {cost_nobody:,}, contact everyone {cost_everyone:,}.',
+    '## Decision',
+    f'Applying the rule: **{SELECTED}** is selected at threshold {THRESHOLD:.2f}, because {reason}. It was fitted on '
+    'the whole development set and scored once on the test set:',
+    md_table(test_view),
+    f"At {THRESHOLD:.2f} the model calls {called:.1%} of the test clients; {test[f'Precision at {THRESHOLD:.2f}']:.1%} "
+    f'of those calls end with a yes (against {y_test.mean():.1%} when calling at random) and they reach '
+    f"{test[f'Recall at {THRESHOLD:.2f}']:.1%} of the subscribers, at an expected cost {saving:.1%} below contacting "
+    f"nobody. The test PR-AUC ({test['PR-AUC']:.4f}) is {test['PR-AUC'] - cv_row['pr_auc_mean']:+.4f} from the "
+    f"cross-validation mean ({cv_row['pr_auc_mean']:.4f} +/- {cv_row['pr_auc_std']:.4f}), "
+    + ('inside' if inside else 'just outside')
+    + f' the range of the fold scores ({low_fold:.4f} to {high_fold:.4f}). The final model learns from all development '
+    'rows, a quarter more than each fold model, and the test set is one sample; the leakage checks hold, and nothing '
+    'was changed after the test.',
+    '## Explanations',
+    f'Explained model: {explained_name}. Permutation importance on the test set (10 shuffles), computed after all '
+    'metrics, with the same model retrained once with a pure-noise column:',
+    md_table(perm_view, 4),
+    f"The noise column scores {noise_row['importance_mean']:.4f} +/- {noise_row['importance_std']:.4f} (rank "
+    f'{noise_rank} of {len(perm_table)}). It is not among the {len(clear)} columns whose mean drop is more than twice '
+    'their std, so its effect cannot be told apart from zero, like every column ranked below it. In SHAP it ranks '
+    f"{shap_noise_rank} of {len(noise_abs)} (mean |SHAP| {noise_abs['noise']:.4f} against {noise_abs.iloc[0]:.4f} for "
+    f'{noise_abs.index[0]}): the trees still split on a random column with many distinct values, so a SHAP rank alone '
+    'does not prove a column matters.',
+    'Top SHAP columns of the selected model: ' + ', '.join(f'{f} ({v:.4f})' for f, v in mean_abs.head(5).items())
+    + f'. SHAP values are in {units} units, not percentage points. Additivity check for the client ranked first: base '
+    f'value + SHAP values = {rebuilt:.4f}, model output = {own:.4f}. These describe what the model uses, not what makes '
+    'a client subscribe, and related columns (month and day, `pdays` and `poutcome`) share importance.',
+    '## Fairness',
+    f'Out-of-fold predictions of the development set at threshold {THRESHOLD:.2f}:',
+    md_table(fair_view, 4),
+    ' | '.join(f'{k}: {v:.4f}' for k, v in gaps.items()),
+    f"Selection is highest for {hi['age_band']} ({hi['selection_rate']:.3f}, base rate {hi['base_rate']:.3f}) and "
+    f"lowest for {lo['age_band']} ({lo['selection_rate']:.3f}, base rate {lo['base_rate']:.3f}). Part of the gap "
+    f'follows from the different base rates (base-rate gap {base_gap:.3f}), but the selection-rate gap is '
+    + ('larger' if gaps['Demographic parity difference'] > base_gap else 'not larger')
+    + f' and selection rate divided by base rate is {ratios}. Recall is '
+    f"{tpr_hi['tpr']:.3f} for {tpr_hi['age_band']} and {tpr_lo['tpr']:.3f} for {tpr_lo['age_band']}. "
+    + ('The disparate impact ratio is below 0.8: the four-fifths rule raises a warning flag, not a legal verdict. '
+       if four_fifths else 'The disparate impact ratio is at least 0.8, so no four-fifths flag, which is not proof of '
+       'fairness. ')
+    + f"The smallest band ({smallest['age_band']}, {smallest['n']:,} rows) gives the least precise rates. Hand check "
+    f"for 30 to 59: selection rate ({mid['tp']} + {mid['fp']}) / {mid['n']} = {(mid['tp'] + mid['fp']) / mid['n']:.4f}, "
+    f"TPR {mid['tp']} / ({mid['tp']} + {mid['fn']}) = {mid['tp'] / (mid['tp'] + mid['fn']):.4f}. No fix was applied: "
+    "using age, or a threshold per band, is a decision for the bank's compliance team.",
+    '## Segment findings',
+    '**Exploratory:** found by looking, not tested in advance; leads to check on new data, causes not verified. Same '
+    'out-of-fold predictions; 95% interval from 1,000 bootstrap resamples of the rows inside each job.',
+    md_table(seg_view, 3),
+    f"Exploratory finding: the error rate is highest for {worst['job']} ({worst['error_rate']:.3f}, "
+    f"{worst['ci_low']:.3f} to {worst['ci_high']:.3f}) and {second['job']} ({second['error_rate']:.3f}, "
+    f"{second['ci_low']:.3f} to {second['ci_high']:.3f}), against {seg['error'].mean():.3f} overall and "
+    f"{best_seg['error_rate']:.3f} for {best_seg['job']}. The model calls {worst['selection_rate']:.1%} of "
+    f"{worst['job']} and {second['selection_rate']:.1%} of {second['job']} clients against {seg['pred'].mean():.1%} "
+    'overall, so more calls may mean more wrong calls; a possible cause, not a verified one. '
+    + (f'{n_small} job segments have fewer than {MIN_N} rows and are flagged.' if n_small else
+       f'No job has fewer than {MIN_N} rows, so none is flagged as small.'),
+    '## Limitations',
+    '- One older phone campaign of one Portuguese bank: behaviour, products and economic conditions may differ today.',
+    f'- The costs ({COST_FN} and {COST_FP}) are teaching assumptions; real costs would change the threshold and maybe '
+    'the selected model.',
+    '- The data is ordered in time (month and day) but the splits are random, so results may be more optimistic than '
+    'on a later period.',
+    '- Balanced class weights push the probabilities up and they are not calibrated, so a score is not a true chance '
+    'of subscribing.',
+    '- The fairness check covers three age bands at one threshold: a basic audit, not a legal or ethical clearance.',
+    '- Importance, SHAP and segments describe model behaviour on observational data, not causes, and SHAP gave weight '
+    'to the noise column.',
+    '- Five folds and one test split give a rough idea of uncertainty, and the fit times depend on the machine.',
+    '- `poutcome` and `pdays` depend on how earlier contacts were recorded, which may not hold in a real deployment.',
+]
+report = '\n\n'.join(lines) + '\n'
+with open('model_selection_report.md', 'w', encoding='utf-8') as f:
+    f.write(report)
+print('Saved model_selection_report.md |', len(report.split()), 'words')
+print(f'Run time: {(time.time() - start) / 60:.1f} minutes')
