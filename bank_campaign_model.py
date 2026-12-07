@@ -121,3 +121,27 @@ X_dev, X_test, y_dev, y_test = train_test_split(X, y, test_size=0.2, stratify=y,
 print(f'Development rows: {len(X_dev)} | test rows: {len(X_test)}')
 print(f'Positive rate, full: {y.mean():.4f} | development: {y_dev.mean():.4f} | test: {y_test.mean():.4f}')
 cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+
+# 3. Compare candidates on the same folds, PR-AUC first
+print('\n=== 3. Compare candidates ===')
+candidates = {
+    'Baseline (prior)': DummyClassifier(strategy='prior'),
+    'Logistic regression': Pipeline([('scale', StandardScaler()),
+                                     ('model', LogisticRegression(class_weight='balanced', max_iter=1000,
+                                                                  random_state=RANDOM_STATE))]),
+    'Random Forest': RandomForestClassifier(n_estimators=300, class_weight='balanced', random_state=RANDOM_STATE,
+                                            n_jobs=-1),
+    'LightGBM (default)': LGBMClassifier(n_estimators=300, learning_rate=0.05, class_weight='balanced',
+                                         random_state=RANDOM_STATE, verbose=-1),
+}
+fold_pr, rows = {}, []
+for name, model in candidates.items():
+    s = score(model)
+    fold_pr[name] = s['test_pr_auc']
+    rows.append(summarise(name, s))
+table = pd.DataFrame(rows).sort_values('pr_auc_mean', ascending=False).reset_index(drop=True)
+print(table.round(4).to_string(index=False))
+base = table.set_index('model').loc['Baseline (prior)']
+print(f"Baseline check: PR-AUC {base['pr_auc_mean']:.4f} vs development positive rate {y_dev.mean():.4f} | "
+      f"ROC-AUC {base['roc_auc_mean']:.4f} vs 0.5")
+top_two_before = compare_top_two(table)
